@@ -1,0 +1,504 @@
+
+trigger: none
+pr: none
+
+parameters:
+
+  - name: subscriptionId
+    displayName: Azure Subscription ID
+    type: string
+    default: ''
+
+  - name: resourceGroup
+    displayName: Resource Group Name
+    type: string
+    default: ''
+
+  - name: resourceName
+    displayName: Azure Resource Name
+    type: string
+    default: ''
+
+  - name: resourceType
+    displayName: Azure Resource Type
+    type: string
+    default: ''
+    # Example: Microsoft.KeyVault/vaults
+
+  - name: diagnosticSettingName
+    displayName: Diagnostic Setting Name
+    type: string
+    default: diag-to-log-analytics
+
+  - name: logMode
+    displayName: Log Configuration
+    type: string
+    default: allLogs
+    values:
+      - allLogs
+      - allCategories
+
+  - name: enableLogs
+    displayName: Enable Logs
+    type: boolean
+    default: true
+
+  - name: enableMetrics
+    displayName: Enable Metrics
+    type: boolean
+    default: true
+
+variables:
+
+  # Update with your Azure DevOps Service Connection
+  - name: azureServiceConnection
+    value: 'YOUR-AZURE-SERVICE-CONNECTION'
+
+  # Existing Log Analytics Workspace resource ID
+  - name: logAnalyticsWorkspaceId
+    value: '/subscriptions/WORKSPACE-SUBSCRIPTION/resourceGroups/WORKSPACE-RG/providers/Microsoft.OperationalInsights/workspaces/WORKSPACE-NAME'
+
+  # Terraform remote state configuration
+  - name: backendResourceGroup
+    value: 'rg-terraform-state'
+
+  - name: backendStorageAccount
+    value: 'stterraformstate'
+
+  - name: backendContainer
+    value: 'tfstate'
+
+  - name: terraformVersion
+    value: '1.11.2'
+
+pool:
+  vmImage: ubuntu-24.04
+
+stages:
+
+  - stage: DeployDiagnosticSettings
+    displayName: Deploy Azure Diagnostic Settings
+
+    jobs:
+
+      - job: TerraformDeployment
+        displayName: Configure Diagnostic Settings
+
+        steps:
+
+          - checkout: self
+
+          # Install Terraform
+          - task: TerraformInstaller@1
+            displayName: Install Terraform
+            inputs:
+              terraformVersion: $(terraformVersion)
+
+          # Azure login and deployment
+          - task: AzureCLI@2
+            displayName: Discover Resource and Deploy Terraform
+            inputs:
+              azureSubscription: $(azureServiceConnection)
+              scriptType: bash
+              scriptLocation: inlineScript
+              addSpnToEnvironment: true
+
+              inlineScript: |
+
+                set -euo pipefail
+
+                echo "=================================="
+                echo "Azure Diagnostic Settings Deployment"
+                echo "=================================="
+
+                # Input validation
+
+                if [[ -z "$SUBSCRIPTION_ID" ||
+                      -z "$RESOURCE_GROUP" ||
+                      -z "$RESOURCE_NAME" ||
+                      -z "$RESOURCE_TYPE" ]]; then
+                  echo "ERROR: Required resource parameters are missing."
+                  exit 1
+                fi
+
+                # Set subscription
+
+                az account set --subscription "$SUBSCRIPTION_ID"
+
+                echo "Azure subscription selected."
+
+                # Discover resource ID
+
+                echo "Searching for Azure resource..."
+
+                RESOURCE_IDS=$(az resource list \
+                  --subscription "$SUBSCRIPTION_ID" \
+                  --resource-group "$RESOURCE_GROUP" \
+                  --name "$RESOURCE_NAME" \
+                  --resource-type "$RESOURCE_TYPE" \
+                  --query "[].id" \
+                  --output tsv)
+
+                MATCH_COUNT=$(printf '%s\n' "$RESOURCE_IDS" |
+                  sed '/^$/d' | wc -l)
+
+                if [[ "$MATCH_COUNT" -ne 1 ]]; then
+                  echo "ERROR: Expected exactly one resource."
+                  echo "Found: $MATCH_COUNT"
+                  echo "$RESOURCE_IDS"
+                  exit 1
+                fi
+
+                RESOURCE_ID="$RESOURCE_IDS"
+
+                echo "Resource found:"
+                echo "$RESOURCE_ID"
+
+                # Validate workspace exists
+
+                WORKSPACE_ID="$LOG_ANALYTICS_WORKSPACE_ID"
+
+                az resource show \
+                  --ids "$WORKSPACE_ID" \
+                  --query id \
+                  --output tsv >/dev/null
+
+                echo "Log Analytics Workspace validated."
+
+                # Create unique Terraform state key
+
+                SAFE_RESOURCE_NAME=$(echo "$RESOURCE_NAME" |
+                  tr '[:upper:]' '[:lower:]' |
+                  sed 's/[^a-z0-9-]/-/g')
+
+                SAFE_RESOURCE_TYPE=$(echo "$RESOURCE_TYPE" |
+                  tr '[:upper:]' '[:lower:]' |
+                  sed 's/[^a-z0-9-]/-/g')
+
+                STATE_KEY="diagnostic-settings/${SUBSCRIPTION_ID}/${SAFE_RESOURCE_TYPE}/${RESOURCE_GROUP}/${SAFE_RESOURCE_NAME}.tfstate"
+
+                # Terraform working directory
+
+                cd "$(Build.SourcesDirectory)/terraform"
+
+                # Terraform initialization
+
+                terraform init \
+                  -input=false \
+                  -backend-config="resource_group_name=$(backendResourceGroup)" \
+                  -backend-config="storage_account_name=$(backendStorageAccount)" \
+                  -backend-config="container_name=$(backendContainer)" \
+                  -backend-config="key=${STATE_KEY}" \
+                  -backend-config="use_azuread_auth=true" \
+                  -backend-config="use_cli=true"
+
+                # Terraform variables
+
+                TFVARS=(
+                  "-var=subscription_id=${SUBSCRIPTION_ID}"
+                  "-var=target_resource_id=${RESOURCE_ID}"
+                  "-var=log_analytics_workspace_id=${WORKSPACE_ID}"
+                  "-var=diagnostic_setting_name=${DIAGNOSTIC_SETTING_NAME}"
+                  "-var=log_mode=${LOG_MODE}"
+                  "-var=enable_logs=${ENABLE_LOGS}"
+                  "-var=enable_metrics=${ENABLE_METRICS}"
+                )
+
+                # Import existing diagnostic setting if it is not
+                # already tracked in this resource's Terraform state.
+
+                if ! terraform state show \
+                    azurerm_monitor_diagnostic_setting.this >/dev/null 2>&1; then
+
+                  echo "Checking for an existing diagnostic setting..."
+
+                  if az monitor diagnostic-settings show \
+                      --name "$DIAGNOSTIC_SETTING_NAME" \
+                      --resource "$RESOURCE_ID" \
+                      --output none 2>/dev/null; then
+
+                    echo "Existing setting found. Importing into Terraform state."
+
+                    terraform import \
+                      -input=false \
+                      "${TFVARS[@]}" \
+                      azurerm_monitor_diagnostic_setting.this \
+                      "${RESOURCE_ID}|${DIAGNOSTIC_SETTING_NAME}"
+
+                  else
+                    echo "No existing setting found. Terraform will create it."
+                  fi
+                fi
+
+                # Terraform format validation
+
+                terraform fmt -check
+
+                # Terraform validation
+
+                terraform validate
+
+                # Terraform plan
+
+                terraform plan \
+                  -input=false \
+                  "${TFVARS[@]}" \
+                  -out=tfplan
+
+                # Terraform apply
+
+                terraform apply \
+                  -input=false \
+                  -auto-approve \
+                  tfplan
+
+                # Verify deployment
+
+                echo "Verifying diagnostic setting..."
+
+                az monitor diagnostic-settings show \
+                  --name "$DIAGNOSTIC_SETTING_NAME" \
+                  --resource "$RESOURCE_ID" \
+                  --output json
+
+                echo "=================================="
+                echo "Diagnostic Settings Deployment Successful"
+                echo "=================================="
+
+            env:
+
+              SUBSCRIPTION_ID: ${{ parameters.subscriptionId }}
+              RESOURCE_GROUP: ${{ parameters.resourceGroup }}
+              RESOURCE_NAME: ${{ parameters.resourceName }}
+              RESOURCE_TYPE: ${{ parameters.resourceType }}
+
+              DIAGNOSTIC_SETTING_NAME: ${{ parameters.diagnosticSettingName }}
+
+              LOG_MODE: ${{ parameters.logMode }}
+              ENABLE_LOGS: ${{ parameters.enableLogs }}
+              ENABLE_METRICS: ${{ parameters.enableMetrics }}
+
+              LOG_ANALYTICS_WORKSPACE_ID: $(logAnalyticsWorkspaceId)
+
+
+
+==========================
+
+
+output "diagnostic_setting_id" {
+  description = "Created diagnostic setting ID"
+  value       = azurerm_monitor_diagnostic_setting.this.id
+}
+
+output "diagnostic_setting_name" {
+  description = "Diagnostic setting name"
+  value       = azurerm_monitor_diagnostic_setting.this.name
+}
+
+output "target_resource_id" {
+  description = "Target Azure resource ID"
+  value       = var.target_resource_id
+}
+
+output "enabled_log_categories" {
+  description = "Individual log categories enabled"
+  value       = local.selected_log_categories
+}
+
+output "enabled_all_logs_group" {
+  description = "Whether the allLogs group was enabled"
+  value       = local.enable_all_logs_group
+}
+
+output "enabled_metrics" {
+  description = "Enabled metric categories"
+  value       = local.selected_metrics
+}
+
+
+==========
+
+# Discover supported diagnostic categories
+
+data "azurerm_monitor_diagnostic_categories" "target" {
+  resource_id = var.target_resource_id
+}
+
+# Determine which categories to enable
+
+locals {
+  supports_all_logs = contains(
+    data.azurerm_monitor_diagnostic_categories.target.log_category_groups,
+    "allLogs"
+  )
+
+  enable_all_logs_group = (
+    var.enable_logs &&
+    var.log_mode == "allLogs" &&
+    local.supports_all_logs
+  )
+
+  enable_individual_logs = (
+    var.enable_logs &&
+    !local.enable_all_logs_group
+  )
+
+  selected_log_categories = (
+    local.enable_individual_logs
+    ? data.azurerm_monitor_diagnostic_categories.target.log_category_types
+    : []
+  )
+
+  selected_metrics = (
+    var.enable_metrics
+    ? data.azurerm_monitor_diagnostic_categories.target.metrics
+    : []
+  )
+}
+
+# Create diagnostic setting
+
+resource "azurerm_monitor_diagnostic_setting" "this" {
+
+  name                       = var.diagnostic_setting_name
+  target_resource_id         = var.target_resource_id
+  log_analytics_workspace_id = var.log_analytics_workspace_id
+
+  log_analytics_destination_type = var.log_analytics_destination_type
+
+  # Enable allLogs category group when supported
+
+  dynamic "enabled_log" {
+    for_each = local.enable_all_logs_group ? [1] : []
+
+    content {
+      category_group = "allLogs"
+    }
+  }
+
+  # Otherwise enable individual log categories
+
+  dynamic "enabled_log" {
+    for_each = local.selected_log_categories
+
+    content {
+      category = enabled_log.value
+    }
+  }
+
+  # Enable supported metrics
+
+  dynamic "enabled_metric" {
+    for_each = local.selected_metrics
+
+    content {
+      category = enabled_metric.value
+    }
+  }
+
+  lifecycle {
+    precondition {
+      condition = (
+        length(local.selected_log_categories) > 0 ||
+        local.enable_all_logs_group ||
+        length(local.selected_metrics) > 0
+      )
+
+      error_message = "The selected Azure resource has no supported diagnostic categories or metrics to enable."
+    }
+  }
+}
+
+
+
+==================
+
+
+variable "subscription_id" {
+  description = "Azure subscription ID"
+  type        = string
+}
+
+variable "target_resource_id" {
+  description = "Full Azure resource ID"
+  type        = string
+}
+
+variable "log_analytics_workspace_id" {
+  description = "Existing Log Analytics Workspace resource ID"
+  type        = string
+}
+
+variable "diagnostic_setting_name" {
+  description = "Diagnostic setting name"
+  type        = string
+  default     = "diag-to-log-analytics"
+}
+
+variable "enable_logs" {
+  description = "Enable supported diagnostic logs"
+  type        = bool
+  default     = true
+}
+
+variable "enable_metrics" {
+  description = "Enable supported diagnostic metrics"
+  type        = bool
+  default     = true
+}
+
+variable "log_mode" {
+  description = "allLogs uses the category group when supported; otherwise all individual categories are enabled."
+  type        = string
+  default     = "allLogs"
+
+  validation {
+    condition = contains(
+      ["allLogs", "allCategories"],
+      var.log_mode
+    )
+    error_message = "log_mode must be allLogs or allCategories."
+  }
+}
+
+variable "log_analytics_destination_type" {
+  description = "Optional Log Analytics destination type. Leave null for resources where this is not configurable."
+  type        = string
+  default     = null
+
+  validation {
+    condition = (
+      var.log_analytics_destination_type == null ||
+      contains(
+        ["Dedicated", "AzureDiagnostics"],
+        var.log_analytics_destination_type
+      )
+    )
+    error_message = "Destination type must be Dedicated, AzureDiagnostics, or null."
+  }
+}
+
+=======================
+
+
+provider "azurerm" {
+  features {}
+
+  subscription_id = var.subscription_id
+}
+
+=================
+
+
+terraform {
+  required_version = ">= 1.5.0"
+
+  required_providers {
+    azurerm = {
+      source  = "hashicorp/azurerm"
+      version = "~> 3.117"
+    }
+  }
+
+  backend "azurerm" {}
+}
